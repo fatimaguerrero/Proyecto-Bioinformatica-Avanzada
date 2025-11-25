@@ -1,0 +1,925 @@
+---
+title: "project"
+output: html_document
+date: "2025-11-08"
+---
+
+```{r}
+required <- c(
+  "GEOquery","tidyverse","limma","annotate","hgu133a.db",
+  "Rtsne","uwot","caret","randomForest","e1071","pROC",
+  "clusterProfiler","org.Hs.eg.db","enrichplot","pheatmap","factoextra"
+)
+
+for(p in required){
+  if(!requireNamespace(p, quietly = TRUE)){
+    tryCatch({
+      BiocManager::install(p, ask = FALSE)
+    }, error=function(e){
+      message("⚠️ No se pudo instalar: ", p)
+    })
+  }
+  library(p, character.only = TRUE)
+}
+```
+
+```{r}
+BiocManager::install("GSVA")
+
+```
+
+```{r}
+install.packages("precrec")
+```
+
+
+```{r}
+library(dplyr)
+```
+
+```{r}
+dir.create("C:/R_temp", showWarnings = FALSE)
+Sys.setenv(TMPDIR = "C:/R_temp")
+Sys.setenv(TEMP = "C:/R_temp")
+Sys.setenv(TMP = "C:/R_temp")
+options(download.file.method = "wininet")
+gse <- getGEO("GSE25066", GSEMatrix = TRUE)
+```
+
+```{r}
+file <- "C:/Users/FATIMA/Downloads/GSE25066_series_matrix.txt.gz"
+
+gse <- getGEO(filename = file)
+eset <- gse[[1]]
+
+expr <- exprs(gse)
+pheno <- pData(gse)
+```
+
+```{r}
+gse_id <- "GSE25066"
+gse <- getGEO(gse_id, GSEMatrix = TRUE)
+eset <- gse[[1]] # tomar la primera matriz
+expr <- exprs(eset) # matriz genes x muestras
+pheno <- pData(eset) %>% as.data.frame()
+```
+
+crear label pCR
+
+```{r}
+pheno <- pheno %>%
+  mutate(label_pCR = case_when(
+    `pathologic_response_pcr_rd:ch1` %in% c("pCR", "Pathologic complete response", "pcr") ~ "pCR",
+    `pathologic_response_pcr_rd:ch1` %in% c("RD", "Residual Disease", "rd") ~ "no_pCR",
+    TRUE ~ NA_character_
+  )) %>%
+  mutate(label_pCR = factor(label_pCR, levels = c("no_pCR", "pCR")))
+
+```
+
+```{r}
+rownames(pheno) <- pheno$geo_accession
+common <- intersect(colnames(expr), rownames(pheno))
+expr <- expr[, common]
+pheno <- pheno[common, ]
+stopifnot(identical(colnames(expr), rownames(pheno)))
+table(pheno$label_pCR, useNA = "ifany")
+```
+
+389 pacientes tuvieron “enfermedad residual” (no_pCR)
+
+99 pacientes alcanzaron respuesta patológica completa (pCR)
+
+20 muestras no tienen datos sobre la respuesta (NA)
+
+Entonces sí tenemos un cierto desequilibrio (aproximadamente 80% no_pCR vs 20% pCR), y unas 20 muestras que debemos excluir antes de cualquier análisis.
+
+Paso siguiente: filtrar solo las muestras válidas
+
+Esto dejará el dataset limpio y alineado antes de continuar al PCA o al análisis diferencial.
+
+```{r}
+# Convertir pheno a data.frame (si no lo está)
+pheno <- as.data.frame(pheno)
+
+# Usar geo_accession como identificador
+rownames(pheno) <- pheno$geo_accession
+
+# Alinear expresión y fenotipo
+common <- intersect(colnames(expr), rownames(pheno))
+expr_sub  <- expr[, common, drop = FALSE]
+pheno_sub <- pheno[common, , drop = FALSE]
+
+# Mantener solo las muestras con etiqueta pCR o no_pCR
+keep <- !is.na(pheno_sub$label_pCR)
+expr_clean  <- expr_sub[, keep, drop = FALSE]
+pheno_clean <- pheno_sub[keep, , drop = FALSE]
+
+# Verificar que todo está bien
+dim(expr_clean)           # genes x muestras
+table(pheno_clean$label_pCR)
+identical(colnames(expr_clean), rownames(pheno_clean))
+
+```
+
+Eso significa que todo está limpio y alineado correctamente 
+
+Tenemos:
+
+22,283 genes (filas)
+
+488 muestras (columnas)
+
+Grupos claramente definidos:
+
+389 con no_pCR
+
+99 con pCR
+
+Y la verificación [1] TRUE confirma que las columnas de la matriz de expresión coinciden 1 a 1 con las filas del fenotipo
+
+Normalización de la expresión:
+
+```{r}
+
+# Normalización entre arrays (ajusta intensidades)
+expr_norm <- normalizeBetweenArrays(expr_clean, method = "quantile")
+
+# Verificar visualmente que las distribuciones se estabilizaron
+par(mfrow = c(1, 2))
+boxplot(expr_clean[, 1:50], main = "Antes de normalizar", outline = FALSE, las = 2)
+boxplot(expr_norm[, 1:50], main = "Después de normalizar", outline = FALSE, las = 2)
+par(mfrow = c(1, 1))
+
+```
+
+```{r}
+library(ggplot2)
+# install.packages("Rtsne")
+library(Rtsne)
+```
+
+
+```{r}
+library(annotate)
+library(hgu133a.db)
+```
+
+```{r}
+# Vector de grupos
+group <- factor(pheno_clean$label_pCR, levels = c("no_pCR", "pCR"))
+
+# Diseño del modelo
+design <- model.matrix(~ 0 + group)
+colnames(design) <- levels(group)
+
+# Ajuste del modelo lineal
+fit <- lmFit(expr_norm, design)
+contrast.matrix <- makeContrasts(pCR - no_pCR, levels = design)
+fit2 <- contrasts.fit(fit, contrast.matrix)
+fit2 <- eBayes(fit2)
+
+# Resultados y filtrado de DEGs
+results <- topTable(fit2, number = Inf, adjust.method = "fdr")
+results$GeneSymbol <- getSYMBOL(rownames(results), "hgu133a.db")
+DEGs <- subset(results, abs(logFC) >= 1 & adj.P.Val < 0.05 & !is.na(GeneSymbol))
+
+cat("Genes diferencialmente expresados (DEGs):", nrow(DEGs), "\n")
+
+```
+
+```{r}
+deg_genes <- rownames(DEGs)
+expr_deg <- expr_norm[deg_genes, ]
+
+X_pca_deg <- t(expr_deg)
+pca_deg <- prcomp(X_pca_deg, center = TRUE, scale. = TRUE)
+
+pca_deg_df <- data.frame(
+  PC1 = pca_deg$x[, 1],
+  PC2 = pca_deg$x[, 2],
+  label_pCR = pheno_clean$label_pCR
+)
+
+library(ggplot2)
+ggplot(pca_deg_df, aes(PC1, PC2, color = label_pCR)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  labs(title = "PCA – solo DEGs significativos (GSE25066)",
+       x = "PC1", y = "PC2", color = "Respuesta") +
+  theme_minimal(base_size = 13)
+
+```
+
+```{r}
+# ===========================================
+# 🔹 t-SNE con genes diferencialmente expresados (DEGs)
+# ===========================================
+# Instalar si no lo tienes
+# if (!require("Rtsne")) install.packages("Rtsne")
+
+library(Rtsne)
+library(ggplot2)
+
+# Seleccionar solo los genes DEGs significativos
+deg_genes <- rownames(DEGs)
+expr_deg <- expr_norm[deg_genes, ]
+
+# Transponer: muestras en filas, genes en columnas
+X_tsne <- t(expr_deg)
+
+# Reducir dimensionalidad previa (opcional, acelera el proceso)
+# Usamos las 50 primeras PCAs antes del t-SNE
+pca_pre <- prcomp(X_tsne, center = TRUE, scale. = TRUE)
+pca_matrix <- pca_pre$x[, 1:50]
+
+# Ejecutar t-SNE
+set.seed(42)
+tsne_res <- Rtsne(pca_matrix, dims = 2, perplexity = 30, verbose = TRUE, max_iter = 1000)
+
+# Crear dataframe para graficar
+tsne_df <- data.frame(
+  Dim1 = tsne_res$Y[,1],
+  Dim2 = tsne_res$Y[,2],
+  label_pCR = pheno_clean$label_pCR
+)
+
+# Graficar resultado
+ggplot(tsne_df, aes(x = Dim1, y = Dim2, color = label_pCR)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  labs(title = "t-SNE – solo DEGs significativos (GSE25066)",
+       subtitle = "Visualización no lineal de muestras pCR vs no_pCR",
+       x = "Dimensión 1", y = "Dimensión 2", color = "Respuesta") +
+  theme_minimal(base_size = 13)
+
+```
+
+```{r}
+# UMAP sobre PCs (estable y rápido)
+# if (!requireNamespace("uwot", quietly = TRUE)) install.packages("uwot")
+library(uwot)
+
+# Usar las primeras 50 PCs (recomendado)
+pca_all <- prcomp(t(expr_norm), center = TRUE, scale. = TRUE)  # si ya lo hiciste, usa ese objeto
+pcs50 <- pca_all$x[, 1:50]
+
+set.seed(42)
+umap_pcs <- uwot::umap(pcs50, n_neighbors = 15, min_dist = 0.1)
+umap_df <- data.frame(UMAP1 = umap_pcs[,1], UMAP2 = umap_pcs[,2], label = pheno_clean$label_pCR)
+
+library(ggplot2)
+ggplot(umap_df, aes(UMAP1, UMAP2, color = label)) +
+  geom_point(size = 2.5, alpha = 0.8) + theme_minimal() +
+  labs(title = "UMAP sobre PCs (top 50)", color = "Respuesta")
+
+# UMAP sobre DEGs (si quieres ver la versión con solo genes informativos)
+deg_genes <- rownames(DEGs)   # requiere que DEGs exista
+expr_degs <- t(expr_norm[deg_genes, ])
+set.seed(42)
+umap_deg <- uwot::umap(expr_degs, n_neighbors = 15, min_dist = 0.1)
+umap_deg_df <- data.frame(UMAP1 = umap_deg[,1], UMAP2 = umap_deg[,2], label = pheno_clean$label_pCR)
+
+ggplot(umap_deg_df, aes(UMAP1, UMAP2, color = label)) +
+  geom_point(size = 2.5, alpha = 0.8) + theme_minimal() +
+  labs(title = "UMAP (solo DEGs)", color = "Respuesta")
+
+```
+
+```{r}
+results$GeneSymbol <- ifelse(is.null(results$GeneSymbol), rownames(results), results$GeneSymbol)
+results$GeneLabel <- ifelse(is.na(results$GeneSymbol) | results$GeneSymbol == "",
+                            rownames(results),
+                            results$GeneSymbol)
+
+```
+
+```{r}
+DEGs <- subset(results, abs(logFC) >= 1 & adj.P.Val < 0.05)
+cat("Genes significativos:", nrow(DEGs), "\n")
+
+```
+
+```{r}
+library(EnhancedVolcano)
+
+EnhancedVolcano(
+  results,
+  lab = results$GeneLabel,
+  x = 'logFC',
+  y = 'adj.P.Val',
+  title = "Diferencia de expresión: pCR vs no_pCR",
+  subtitle = "Genes diferencialmente expresados en respuesta al tratamiento",
+  caption = paste("Total genes:", nrow(results),
+                  "| DEGs:", nrow(DEGs),
+                  "| Corte: |log₂FC| ≥ 1 y FDR < 0.05"),
+  pCutoff = 0.05,
+  FCcutoff = 1,
+  xlab = bquote(~Log[2]~"Fold Change"),
+  ylab = bquote(~-Log[10]~"FDR ajustado"),
+  col = c("gray70", "dodgerblue3", "firebrick2", "darkviolet"),
+  pointSize = 2.5,
+  labSize = 3.5,
+  drawConnectors = TRUE,
+  widthConnectors = 0.7,
+  colConnectors = "gray40",
+  selectLab = head(DEGs$GeneSymbol, 10)
+)
+
+```
+
+```{r}
+dek_probe <- "200934_at"
+
+# Extraer su expresión del objeto expr_clean
+expr_dek <- as.numeric(expr_clean[dek_probe, ])
+
+# Crear el data frame para graficar
+df_dek <- data.frame(
+  sample = colnames(expr_clean),
+  DEK = expr_dek,
+  grupo = pheno_clean$label_pCR
+)
+
+# Gráfico comparativo
+library(ggplot2)
+ggplot(df_dek, aes(grupo, DEK, fill = grupo)) +
+  geom_boxplot(alpha = 0.6) +
+  geom_jitter(width = 0.15, alpha = 0.5) +
+  labs(title = paste("Expresión del gen DEK (", dek_probe, ")"),
+       x = "Grupo", y = "Nivel de expresión (log2)") +
+  theme_minimal(base_size = 13)
+
+```
+
+Si DEK está más alto en pCR:
+
+Significa que el gen DEK está sobreexpresado en pacientes que respondieron completamente al tratamiento. Esto sugiere que DEK podría estar asociado a una respuesta favorable (mayor sensibilidad al tratamiento).
+
+Si DEK está más bajo en pCR (y alto en no_pCR):
+
+Indicaría que DEK está asociado a resistencia al tratamiento. En ese caso, el aumento de DEK podría relacionarse con procesos proliferativos o mecanismos de reparación del ADN que dificultan la eliminación del tumor.
+
+```{r}
+library(annotate); library(hgu133a.db)
+
+group <- factor(pheno_clean$label_pCR, levels = c("no_pCR","pCR"))
+design <- model.matrix(~0 + group)
+colnames(design) <- levels(group)
+
+fit <- lmFit(expr_norm, design)
+cm <- makeContrasts(pCR - no_pCR, levels = design)
+fit2 <- contrasts.fit(fit, cm)
+fit2 <- eBayes(fit2)
+
+results <- topTable(fit2, number = Inf, adjust.method = "fdr")
+results$GeneSymbol <- annotate::getSYMBOL(rownames(results), "hgu133a.db")
+DEGs <- subset(results, abs(logFC) >= 1 & adj.P.Val < 0.05 & !is.na(GeneSymbol))
+nrow(DEGs)
+
+```
+
+```{r}
+library(clusterProfiler); library(org.Hs.eg.db); library(enrichplot)
+
+entrez <- bitr(DEGs$GeneSymbol, fromType="SYMBOL", toType="ENTREZID", OrgDb=org.Hs.eg.db)
+ego <- enrichGO(entrez$ENTREZID, OrgDb=org.Hs.eg.db, ont="BP", readable = TRUE)
+write.csv(ego@result, "GO_enrichment_DEGs.csv", row.names = FALSE)
+dotplot(ego, showCategory = 12) + ggtitle("GO BP enriched (DEGs)")
+
+```
+```{r}
+# --- PRE-REQUISITO: AGREGACIÓN DE EXPRESIÓN DE SONDA A NIVEL DE GEN ---
+
+# Este paso es CRUCIAL para GSVA, ya que GSVA requiere que las filas de la
+# matriz de expresión sean SÍMBOLOS de genes, no IDs de sonda.
+
+# 1. Crear un dataframe de mapeo sonda -> gen SYMBOL
+# Usaremos 'results' (el resultado del topTable de limma) que ya debería
+# contener la anotación 'GeneSymbol' si se ejecutó el paso 'setAndMerge'.
+# El mapeo debe ser: ID de Sonda -> GeneSymbol
+
+# Filtramos resultados por aquellas sondas que tienen un Símbolo de Gen
+# y creamos un vector nombrado (Símbolo de Gen como valor, ID de Sonda como nombre).
+# Esto asegura que el filtro posterior en 'expr_norm' sea por los nombres de las sondas.
+results_annotated <- results %>%
+  dplyr::filter(!is.na(GeneSymbol) & GeneSymbol != "")
+
+probe_map <- setNames(results_annotated$GeneSymbol, rownames(results_annotated))
+
+
+# 2. Convertir la matriz de expresión normalizada (por sonda) a un dataframe,
+# y agregar la columna GeneSymbol usando el mapeo 'probe_map'.
+expr_df <- as.data.frame(expr_norm) %>%
+  tibble::rownames_to_column(var = "Probe") %>%
+  
+  # AHORA FILTRAMOS LAS SONDAS DE expr_norm QUE EXISTEN EN probe_map
+  # Esto debería mantener las ~54k sondas que sí se pudieron anotar.
+  dplyr::filter(Probe %in% names(probe_map)) %>%
+  
+  # Añadimos el GeneSymbol a las filas filtradas
+  dplyr::mutate(GeneSymbol = probe_map[Probe]) %>%
+  
+  # Doble chequeo: eliminar cualquier fila que por error tenga GeneSymbol NA/vacío
+  dplyr::filter(!is.na(GeneSymbol) & GeneSymbol != "")
+
+
+# 3. Agrupar por GeneSymbol y calcular la media de expresión (agregación)
+# Usamos 'across' con una función anónima para evitar la advertencia de '... argument of across()'
+expr_gene <- expr_df %>%
+  dplyr::group_by(GeneSymbol) %>%
+  dplyr::summarise(across(where(is.numeric), ~mean(., na.rm = TRUE))) %>%
+  tibble::column_to_rownames(var = "GeneSymbol") %>%
+  as.matrix()
+
+cat("Dimensiones de la matriz de expresión por gen:", dim(expr_gene), "\n")
+```
+
+```{r}
+# =====================================
+#   KEGG → SYMBOL gene sets (versión robusta)
+# =====================================
+
+# 1. Extraer cada geneID como vector
+kegg_symbol_list <- lapply(ekegg@result$geneID, function(x) {
+  unique(unlist(strsplit(x, "/")))
+})
+
+# 2. Nombrar pathways por su descripción
+names(kegg_symbol_list) <- ekegg@result$Description
+
+# 3. Filtrar pathways vacíos o con menos de 5 genes
+kegg_symbol_list <- kegg_symbol_list[sapply(kegg_symbol_list, length) >= 5]
+
+cat("Vías KEGG listas para GSVA:", length(kegg_symbol_list), "\n")
+
+```
+```{r}
+library(GSVA)
+
+param <- gsvaParam(
+  expr     = expr_gene,        # tu matriz por GEN
+  geneSets = kegg_symbol_list,
+  minSize  = 5,
+  maxSize  = 500,
+  kcdf     = "Gaussian"
+)
+
+gsva_scores <- gsva(param)
+
+dim(gsva_scores)
+
+```
+Tengo 2 vías y 488 muestras
+
+Esto es totalmente normal si el enriquecimiento con KEGG (ekegg) solo devolvió dos vías significativas o si las demás quedaron fuera por:
+
+tener menos de 5 genes
+
+no mapear bien
+
+tener símbolos duplicados
+
+quedar vacías después del procesamiento
+
+En realidad → GSVA funcionó perfectamente.
+```{r}
+# ¿cuáles son las dos vías KEGG que sí están listas para analizar.
+rownames(gsva_scores)
+```
+```{r}
+library(pheatmap)
+
+pheatmap(gsva_scores,
+         scale = "row",
+         annotation_col = pheno_clean["label_pCR"],
+         show_rownames = TRUE,
+         show_colnames = FALSE,
+         clustering_method = "ward.D2",
+         main = "GSVA – Actividad de vías KEGG (pCR vs no_pCR)")
+
+```
+heatmap de actividad de las 2 vías en las 488 muestras.
+
+```{r}
+gsva_df <- as.data.frame(t(gsva_scores))
+gsva_df$label <- pheno_clean$label_pCR
+
+library(ggplot2)
+
+for (pathway in rownames(gsva_scores)) {
+  p <- ggplot(gsva_df, aes(x = label, y = .data[[pathway]], fill = label)) +
+    geom_boxplot() +
+    theme_minimal() +
+    labs(title = paste("Actividad GSVA –", pathway),
+         y = "GSVA score", x = "") +
+    scale_fill_manual(values=c("#999999", "#E69F00"))
+  
+  print(p)
+  
+  test <- wilcox.test(gsva_df[[pathway]] ~ gsva_df$label)
+  cat("\n", pathway, ": p =", test$p.value, "\n")
+}
+
+```
+
+EXPRESIÓN DE ELF5 (por sondas y resumen por gen)
+
+Primero buscamos las sondas que mapean a ELF5, luego graficamos (boxplot/violín), estadística (Wilcoxon) y, si hay varias sondas, mostramos la agregación por gen.
+
+```{r}
+# 1. Buscar sondas que mapean a ELF5 en la tabla 'results'
+elf5_rows <- results[grep("^ELF5$", results$GeneSymbol, ignore.case = TRUE), ]
+elf5_rows
+
+# Si hay filas, tomar los probes
+probes_elf5 <- rownames(elf5_rows)
+probes_elf5
+
+# Si no hay coincidencias por símbolo, buscamos por label parcial:
+# probes_elf5 <- rownames(results)[grep("ELF5", results$GeneLabel, ignore.case = TRUE)]
+
+# 2. Extraer expresión de esas sondas desde expr_clean 
+# Usaremos expr_norm si queremos intensidades normalizadas; expr_clean si es raw
+expr_source <- expr_norm   # o expr_clean 
+
+if(length(probes_elf5) == 0){
+  stop("No se encontraron sondas mapeadas a ELF5 en 'results'. Revisa la anotación.")
+}
+```
+
+```{r}
+# Si hay varias sondas mostramos cada una y una media por muestra
+library(tidyr); library(dplyr); library(ggplot2)
+
+df_list <- lapply(probes_elf5, function(pr){
+  data.frame(sample = colnames(expr_source),
+             probe = pr,
+             expr = as.numeric(expr_source[pr, ]),
+             grupo = pheno_clean$label_pCR,
+             stringsAsFactors = FALSE)
+})
+df_elf5_probes <- bind_rows(df_list)
+```
+
+```{r}
+# Plot por probe (faceted)
+ggplot(df_elf5_probes, aes(grupo, expr, fill = grupo)) +
+  geom_violin(trim = FALSE, alpha = 0.5) +
+  geom_boxplot(width = 0.12, outlier.shape = NA) +
+  geom_jitter(width = 0.12, size = 0.8, alpha = 0.6) +
+  facet_wrap(~ probe, scales = "free_y") +
+  labs(title = "Expresión por sonda de ELF5 (probes)", y = "Expresión (log2 normalizada)", x = "Grupo") +
+  theme_minimal()
+```
+
+```{r}
+# 3. Agregar probes por muestra (promedio) para tener una única medida por gen
+df_elf5_mean <- df_elf5_probes %>%
+  group_by(sample, grupo) %>%
+  summarise(expr_mean = mean(expr, na.rm = TRUE)) %>%
+  ungroup()
+
+# Plot agregado (por gen)
+ggplot(df_elf5_mean, aes(grupo, expr_mean, fill = grupo)) +
+  geom_violin(trim = FALSE, alpha = 0.5) +
+  geom_boxplot(width = 0.12, outlier.shape = NA) +
+  geom_jitter(width = 0.12, size = 0.8, alpha = 0.6) +
+  labs(title = "Expresión agregada de ELF5 (promedio de probes)",
+       y = "Expresión media (log2 normalizada)") +
+  theme_minimal()
+```
+
+```{r}
+# 4. Test estadístico (Wilcoxon) sobre la expresión agregada
+wilcox_elf5 <- wilcox.test(expr_mean ~ grupo, data = df_elf5_mean)
+wilcox_elf5
+```
+
+```{r}
+# 5. Tabla resumen (medias, sd)
+df_elf5_mean %>%
+  group_by(grupo) %>%
+  summarise(n = n(), mean = mean(expr_mean, na.rm=TRUE), sd = sd(expr_mean, na.rm=TRUE),
+            median = median(expr_mean, na.rm=TRUE))
+
+```
+
+ENRIQUECIMIENTO KEGG y VÍAS METABÓLICAS
+
+Convertimos DEGs a Entrez IDs y corremos enrichKEGG, lo dejamos legible con setReadable. Luego dotplot y tabla de salida.
+
+```{r}
+# Paquetes necesarios
+# if(!requireNamespace("clusterProfiler", quietly = TRUE)) BiocManager::install("clusterProfiler")
+# if(!requireNamespace("org.Hs.eg.db", quietly = TRUE)) BiocManager::install("org.Hs.eg.db")
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(DOSE)
+```
+
+```{r}
+# Convertir símbolos DEGs a ENTREZ
+deg_symbols <- unique(DEGs$GeneSymbol)
+entrez_map <- bitr(deg_symbols, fromType="SYMBOL", toType="ENTREZID", OrgDb=org.Hs.eg.db)
+# revisar mapeo
+cat("DEGs totales:", length(deg_symbols), " mappeados a Entrez:", nrow(entrez_map), "\n")
+
+# Enriquecimiento KEGG
+ekegg <- enrichKEGG(gene = entrez_map$ENTREZID,
+                    organism = 'hsa',
+                    pvalueCutoff = 0.05)
+# Hacer legible (SYMBOL)
+ekegg <- setReadable(ekegg, OrgDb = org.Hs.eg.db, keyType = "ENTREZID")
+
+# Ver top vías
+head(ekegg@result, 10)
+
+# Dotplot y ggraph
+dotplot(ekegg, showCategory = 10, title = "KEGG pathways enriched (DEGs)")
+
+# Guardar resultados
+write.csv(ekegg@result, "KEGG_enrichment_DEGs.csv", row.names = FALSE)
+
+```
+
+
+
+```{r}
+# --- Heatmap con genes agregados por símbolo ---
+
+library(annotate)
+library(hgu133a.db)
+
+# 1. Mapear probes → símbolos
+probes <- rownames(expr_norm)
+symbols <- annotate::getSYMBOL(probes, "hgu133a.db")
+probe2symbol <- data.frame(probe = probes, symbol = symbols)
+
+# 2. Mantener solo probes con símbolo
+valid_idx <- !is.na(probe2symbol$symbol)
+expr_sym <- expr_norm[valid_idx, ]
+rownames(expr_sym) <- probe2symbol$symbol[valid_idx]
+
+# 3. Agregar expresiones por gen (promedio)
+expr_gene <- rowsum(expr_sym, group = rownames(expr_sym))
+expr_gene <- expr_gene / as.numeric(table(rownames(expr_sym)))
+
+# 4. Seleccionar TOP N genes por adj.P.Val
+N <- 50
+top_genes <- head(unique(DEGs$GeneSymbol), N)
+mat <- expr_gene[top_genes, ]
+
+# 5. Z-score por fila
+mat_z <- t(scale(t(mat)))
+
+# 6. Anotación pCR/no_pCR
+anno_col <- data.frame(Response = pheno_clean$label_pCR)
+rownames(anno_col) <- colnames(mat_z)
+
+pheatmap(
+  mat_z,
+  annotation_col = anno_col,
+  show_colnames = FALSE,
+  cluster_rows = TRUE, cluster_cols = TRUE,
+  main = paste("Heatmap Top", N, "DEGs (Agregados por gen)")
+)
+
+```
+
+```{r}
+library(reshape2)
+
+# Si tenemos expr_raw (raw) y expr_norm (normalizado):
+# expr_raw: genes x muestras (ej. antes de RMA)
+# expr_norm: genes x muestras (después de normalizar)
+# Si no tenemos raw, sólo mostramos expr_norm.
+
+# Ejemplo para expr_norm:
+df_den <- melt(expr_norm)  # columnas: Var1=gene, Var2=sample, value=expr
+colnames(df_den) <- c("Gene","Sample","Expression")
+
+ggplot(df_den, aes(x = Expression, group = Sample)) +
+  geom_density(alpha = 0.15) +
+  labs(title = "Densidad de expresión por muestra (normalizado)",
+       x = "Expresión (log2)", y = "Densidad") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+```
+
+```{r}
+# MA plot con limma
+plotMA(fit2, main = "MA plot: pCR vs no_pCR", cex = 0.5)
+abline(h = c(-1, 1), col = "red", lty = 2)  # cortes de logFC si deseas
+
+```
+
+```{r}
+# --- A. Validación interna ELF5 (GSE25066) ---
+
+# Requerimientos previos: 
+# expr_clean = matriz genes x muestras (ya alineada y normalizada)
+# pheno_clean = dataframe con rownames = sample names y columna label_pCR ("pCR"/"no_pCR")
+# results = tabla limma con columnas logFC, adj.P.Val, GeneSymbol
+
+library(dplyr); library(ggplot2); library(pROC); library(effsize)
+```
+
+```{r}
+# 1) Encontrar las sondas que mapearon a ELF5 en results
+elf5_rows <- results[grep("^ELF5$", results$GeneSymbol, ignore.case = TRUE), ]
+elf5_rows
+```
+
+```{r}
+# 2) Elegir una sonda representativa: la de menor adj.P.Val o mayor |logFC|
+if(nrow(elf5_rows) == 0) stop("No se encontró ELF5 en results. Revisa anotación.")
+elf5_probe_by_p <- rownames(elf5_rows)[which.min(elf5_rows$adj.P.Val)]
+elf5_probe_by_fc <- rownames(elf5_rows)[which.max(abs(elf5_rows$logFC))]
+# Elige una (o compara ambas). Aquí usamos la más significativa:
+elf5_probe <- elf5_probe_by_p
+cat("Usando probe:", elf5_probe, "\n")
+```
+
+```{r}
+# 3) Extraer la expresión y crear DF
+expr_elf5 <- as.numeric(expr_clean[elf5_probe, ])
+df_elf5 <- data.frame(sample = colnames(expr_clean),
+                      ELF5 = expr_elf5,
+                      grupo = pheno_clean$label_pCR,
+                      stringsAsFactors = FALSE)
+# revisar distribución por grupo
+df_elf5 %>% group_by(grupo) %>% summarise(n=n(), mean=mean(ELF5), sd=sd(ELF5), median=median(ELF5))
+```
+
+```{r}
+# 4) Prueba estadística (Wilcoxon) y tamaño de efecto (Cliff's delta)
+wil <- wilcox.test(ELF5 ~ grupo, data = df_elf5, exact = FALSE)
+cdelta <- effsize::cliff.delta(ELF5 ~ grupo, data = df_elf5)
+
+cat("Wilcoxon p-value:", wil$p.value, "\n")
+print(cdelta)
+```
+
+```{r}
+# 5) Boxplot/violin con p-valor en la gráfica
+ggplot(df_elf5, aes(x = grupo, y = ELF5, fill = grupo)) +
+  geom_violin(trim = FALSE, alpha = 0.5) +
+  geom_boxplot(width = 0.12, outlier.shape = NA) +
+  geom_jitter(width = 0.12, size = 1.2, alpha = 0.6) +
+  labs(title = paste0("ELF5 (", elf5_probe, ") - pCR vs no_pCR"),
+       subtitle = paste0("Wilcoxon p = ", signif(wil$p.value,3)),
+       y = "Expresión (log2)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r}
+# 6) ROC — qué tan bien ELF5 separa pCR vs no_pCR (informativo, aunque 1 gen suele tener AUC moderada)
+roc_obj <- roc(response = as.factor(df_elf5$grupo), predictor = df_elf5$ELF5, levels=c("no_pCR","pCR"))
+print(roc_obj$auc)
+plot(roc_obj, main = paste("ROC ELF5 (AUC =", round(as.numeric(roc_obj$auc),3), ")"))
+
+```
+
+```{r}
+# Predicción de respuesta patológica completa (pCR) mediante ML
+## Preparación de datos
+
+library(caret)
+library(randomForest)
+library(e1071)
+library(pROC)
+
+# Usamos los genes diferencialmente expresados (DEGs) como características
+expr_ml <- t(expr_norm[rownames(DEGs), ])  # muestras x genes
+labels <- pheno_clean$label_pCR            # vector de etiquetas pCR/no_pCR
+
+# División train/test 70%-30%
+set.seed(42)
+trainIndex <- createDataPartition(labels, p = 0.7, list = FALSE)
+X_train <- expr_ml[trainIndex, ]
+X_test  <- expr_ml[-trainIndex, ]
+y_train <- labels[trainIndex]
+y_test  <- labels[-trainIndex]
+```
+
+## Random Forest – clasificación
+```{r}
+set.seed(42)
+rf_model <- randomForest(x = X_train, y = y_train, ntree = 500, importance = TRUE)
+rf_pred <- predict(rf_model, X_test)
+rf_probs <- predict(rf_model, X_test, type = "prob")[, "pCR"]  # probabilidad de pCR
+rf_conf <- confusionMatrix(rf_pred, y_test, positive = "pCR")
+rf_conf
+
+roc_rf <- roc(y_test, rf_probs, levels = c("no_pCR", "pCR"))
+plot(roc_rf, main = paste("ROC Random Forest (AUC =", round(auc(roc_rf),3), ")"))
+
+
+# Importancia de los genes
+varImpPlot(rf_model, n.var = 20, main = "Top 20 genes importantes (Random Forest)")
+```
+
+## SVM (Support Vector Machine)
+```{r}
+set.seed(42)
+svm_model <- svm(x = X_train, y = y_train, kernel = "radial", probability = TRUE)
+svm_pred <- predict(svm_model, X_test, probability = TRUE)
+svm_probs <- attr(svm_pred, "probabilities")[, "pCR"]
+
+confusionMatrix(svm_pred, y_test, positive = "pCR")
+roc_svm <- roc(y_test, svm_probs, levels = c("no_pCR", "pCR"))
+plot(roc_svm, col = "darkorange", main = paste("ROC SVM (AUC =", round(auc(roc_svm),3), ")"))
+
+```
+
+## Comparación de modelos (Random Forest vs SVM)
+```{r}
+ggroc(list(RandomForest = roc_rf, SVM = roc_svm)) +
+  ggtitle("Comparación de ROC: Random Forest vs SVM") +
+  theme_minimal()
+
+
+plot(roc_rf, col = "forestgreen", main = "Comparación ROC Random Forest vs SVM")
+plot(roc_svm, col = "darkorange", add = TRUE)
+legend("bottomright", legend = c("Random Forest", "SVM"),
+       col = c("forestgreen", "darkorange"), lwd = 2)
+```
+
+```{r}
+# --- Precision–Recall Curves (más útil con clases desbalanceadas) ---
+
+library(precrec)
+
+labels_bin <- as.numeric(y_test == "pCR")
+scores <- list(RF = rf_probs, SVM = svm_probs)
+
+mm <- mmdata(scores = do.call(cbind, scores),
+             labels = labels_bin,
+             modnames = c("RF", "SVM"))
+
+ev <- evalmod(mm)
+
+autoplot(ev, curvetype = "PRC") +
+  ggtitle("Curva Precision–Recall (RF vs SVM)")
+
+print(auc(ev))  # incluye AUCPR
+
+```
+
+
+```{r}
+# Validación cruzada con balanceo SMOTE
+control <- trainControl(
+  method = "cv",
+  number = 5,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  sampling = "smote",
+  savePredictions = "final"
+)
+
+rf_tuned <- train(
+  x = X_train, y = y_train,
+  method = "rf",
+  metric = "ROC",
+  trControl = control,
+  tuneLength = 5
+)
+
+rf_tuned
+plot(varImp(rf_tuned), top = 20, main = "Top 20 genes importantes (RF CV)")
+
+```
+
+
+##  Interpretación
+```{r}
+cat("\nEvaluación del modelo:\n")
+cat("- Accuracy RF:", round(rf_conf$overall["Accuracy"],3),"\n")
+cat("- AUC RF:", round(auc(roc_rf),3),"\n")
+cat("- AUC SVM:", round(auc(roc_svm),3),"\n")
+
+cat("\nComentarios:\n")
+cat("Random Forest tiende a capturar relaciones no lineales entre genes y respuesta.\n")
+cat("SVM con kernel radial es robusto a alta dimensionalidad, útil en datos transcriptómicos.\n")
+cat("La comparación de AUC permite identificar el modelo más discriminativo para pCR vs no_pCR.\n")
+```
+```{r}
+control <- trainControl(method = "cv", number = 5, classProbs = TRUE, summaryFunction = twoClassSummary)
+rf_tuned <- train(x = X_train, y = y_train,
+                  method = "rf",
+                  metric = "ROC",
+                  trControl = control,
+                  tuneLength = 5)
+control
+rf_tuned
+```
+
+
+
+
+
+
+
